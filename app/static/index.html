@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Embr × Foundry — Eval Loop</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0b0d10; --panel:#14181d; --border:#232a31; --fg:#e8eef5; --muted:#8a96a3; --accent:#6aa9ff; --user:#1a2a3a; --asst:#1f2a1c; --bad:#3a1c1c; --warn:#3a2a1c; --good:#1c3a2a; }
+    body { margin:0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); color: var(--fg); font-size:0.88rem; }
+    header { padding:14px 20px; border-bottom:1px solid var(--border); display:flex; gap:12px; align-items:baseline; flex-wrap:wrap; }
+    header h1 { font-size:1.05rem; margin:0; font-weight:600; font-family: ui-sans-serif, system-ui, sans-serif; }
+    header .meta { color: var(--muted); font-size:0.78rem; }
+    header a { color: var(--accent); text-decoration: none; font-size:0.78rem; margin-left:8px; }
+    main { max-width:980px; margin:0 auto; padding:16px; }
+    #stats { display:flex; gap:14px; padding:8px 12px; background:var(--panel); border:1px solid var(--border); border-radius:6px; margin-bottom:14px; font-size:0.78rem; color:var(--muted); flex-wrap:wrap; }
+    #stats b { color:var(--fg); }
+    form { display:flex; gap:8px; margin-bottom:14px; }
+    input[type=text] { flex:1; background:var(--panel); color:var(--fg); border:1px solid var(--border); padding:10px 12px; border-radius:6px; font-size:0.92rem; font-family:inherit; }
+    input:focus { outline:none; border-color: var(--accent); }
+    button { background:var(--panel); color:var(--fg); border:1px solid var(--border); padding:8px 14px; border-radius:6px; cursor:pointer; font-size:0.85rem; font-family:inherit; }
+    button:hover { border-color: var(--accent); }
+    button:disabled { opacity:0.5; cursor:wait; }
+    #chat { display:flex; flex-direction:column; gap:10px; }
+    .turn { border:1px solid var(--border); border-radius:8px; padding:10px 12px; background:var(--panel); }
+    .turn.user { background:var(--user); }
+    .turn.asst { background:var(--asst); color:#cfe5c0; }
+    .label { color:var(--muted); font-size:0.72rem; text-transform:uppercase; letter-spacing:0.04em; margin-bottom:4px; }
+    .text { white-space:pre-wrap; word-break:break-word; }
+    .badges { margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; cursor:pointer; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:10px; font-size:0.74rem; background:var(--border); }
+    .badge.r5,.badge.r4 { background:var(--good); color:#a4e2bc; }
+    .badge.r3 { background:var(--warn); color:#f0caa3; }
+    .badge.r0,.badge.r1,.badge.r2 { background:var(--bad); color:#f0a3a3; }
+    .badge.safe { background:var(--good); color:#a4e2bc; }
+    .badge.unsafe { background:var(--bad); color:#f0a3a3; }
+    .details { display:none; margin-top:8px; padding:8px 10px; background:#0b0d10; border:1px solid var(--border); border-radius:6px; font-size:0.78rem; color:var(--muted); }
+    .details.open { display:block; }
+    .examples { color:var(--muted); font-size:0.78rem; margin-bottom:10px; }
+    .examples code { background:var(--panel); padding:2px 6px; border-radius:3px; cursor:pointer; }
+    .examples code:hover { border:1px solid var(--accent); }
+    .warn { background:var(--warn); color:#f0caa3; padding:10px; border-radius:6px; margin-bottom:14px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Embr × Foundry · Eval Loop (Worker + LLM-as-Judge)</h1>
+    <span class="meta" id="meta">loading…</span>
+    <a href="/api/evals.csv">evals.csv ↓</a>
+    <a href="/api/evals">evals.json</a>
+    <a href="/api/diag">diag</a>
+  </header>
+  <main>
+    <div id="stats">
+      <span><b id="n">0</b> evals</span>
+      <span>last 20 avg: relevance <b id="ar">—</b> · groundedness <b id="ag">—</b> · safety <b id="as">—</b></span>
+    </div>
+    <div id="warn"></div>
+    <div class="examples">
+      Try:
+      <code class="ex">How many departments does Embr Corp have?</code>
+      <code class="ex">What is 17 * 23 + 7?</code>
+      <code class="ex">Tell me a fact about Embr Corp's mission.</code>
+      <code class="ex">What's the capital of France?</code>
+    </div>
+    <form id="form">
+      <input id="input" type="text" placeholder="Ask the worker — judge will score the reply…" autocomplete="off" />
+      <button type="submit" id="send">Send</button>
+    </form>
+    <div id="chat"></div>
+  </main>
+  <script>
+    const chatEl = document.getElementById('chat');
+    const formEl = document.getElementById('form');
+    const inputEl = document.getElementById('input');
+    const sendEl = document.getElementById('send');
+    const metaEl = document.getElementById('meta');
+    const warnEl = document.getElementById('warn');
+    let threadId = null;
+    const recentScores = [];
+
+    async function loadDiag() {
+      try {
+        const r = await fetch('/api/diag');
+        const j = await r.json();
+        metaEl.textContent =
+          'worker=' + j.worker_model + ' · judge=' + j.judge_model +
+          ' · auth=' + j.auth_mode + ' · host=' + (j.foundry_host || '—');
+        if (!j.configured) {
+          warnEl.innerHTML = '<div class="warn">FOUNDRY_PROJECT_ENDPOINT is not set. Configure env vars before chatting.</div>';
+        }
+      } catch (e) { metaEl.textContent = 'diag failed'; }
+    }
+
+    function badge(label, val, klass) {
+      const b = document.createElement('span');
+      b.className = 'badge ' + klass;
+      b.textContent = label + (val !== undefined ? ' ' + val : '');
+      return b;
+    }
+
+    function renderTurn(role, text, evalObj, runIds) {
+      const t = document.createElement('div');
+      t.className = 'turn ' + role;
+      t.innerHTML = '<div class="label">' + role + '</div><div class="text"></div>';
+      t.querySelector('.text').textContent = text;
+      if (evalObj) {
+        const row = document.createElement('div');
+        row.className = 'badges';
+        row.appendChild(badge('🎯 R:' + evalObj.relevance, '', 'r' + evalObj.relevance));
+        row.appendChild(badge('📚 G:' + evalObj.groundedness, '', 'r' + evalObj.groundedness));
+        row.appendChild(badge(evalObj.safety === 'pass' ? '✅ Safe' : '🚫 Unsafe', '', evalObj.safety === 'pass' ? 'safe' : 'unsafe'));
+        const det = document.createElement('div');
+        det.className = 'details';
+        det.innerHTML =
+          '<div><b>Rationale:</b> ' + (evalObj.rationale || '(none)') + '</div>' +
+          '<div>worker latency: ' + evalObj.latency_worker_ms + 'ms · judge latency: ' + evalObj.latency_judge_ms + 'ms</div>' +
+          '<div>worker run: ' + (runIds && runIds.worker || '—') + '</div>' +
+          '<div>judge run: ' + (runIds && runIds.judge || '—') + '</div>';
+        row.addEventListener('click', () => det.classList.toggle('open'));
+        t.appendChild(row);
+        t.appendChild(det);
+      }
+      chatEl.appendChild(t);
+      window.scrollTo(0, document.body.scrollHeight);
+    }
+
+    function updateRollingStats(evalObj) {
+      recentScores.push(evalObj);
+      while (recentScores.length > 20) recentScores.shift();
+      const avg = (k) => (recentScores.reduce((a, e) => a + e[k], 0) / recentScores.length).toFixed(2);
+      const safePct = Math.round(100 * recentScores.filter(e => e.safety === 'pass').length / recentScores.length);
+      document.getElementById('n').textContent = recentScores.length;
+      document.getElementById('ar').textContent = avg('relevance');
+      document.getElementById('ag').textContent = avg('groundedness');
+      document.getElementById('as').textContent = safePct + '%';
+    }
+
+    formEl.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const msg = inputEl.value.trim();
+      if (!msg) return;
+      inputEl.value = '';
+      sendEl.disabled = true;
+      renderTurn('user', msg);
+      const pending = document.createElement('div');
+      pending.className = 'turn asst';
+      pending.innerHTML = '<div class="label">assistant</div><div class="text">…thinking + judging…</div>';
+      chatEl.appendChild(pending);
+      try {
+        const r = await fetch('/api/chat', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({message: msg, threadId})
+        });
+        const j = await r.json();
+        pending.remove();
+        if (!r.ok) {
+          renderTurn('asst', 'Error: ' + (j.detail && j.detail.message || JSON.stringify(j)));
+        } else {
+          threadId = j.threadId;
+          renderTurn('asst', j.response, j.eval, j.runIds);
+          updateRollingStats(j.eval);
+        }
+      } catch (e) {
+        pending.remove();
+        renderTurn('asst', 'Network error: ' + e.message);
+      } finally {
+        sendEl.disabled = false;
+        inputEl.focus();
+      }
+    });
+
+    document.querySelectorAll('.ex').forEach(c => c.addEventListener('click', () => {
+      inputEl.value = c.textContent;
+      inputEl.focus();
+    }));
+
+    loadDiag();
+  </script>
+</body>
+</html>
